@@ -1,604 +1,404 @@
-import streamlit as st
+import hashlib
+from pathlib import Path
 
-# =========================================================
-# 1. PAGE CONFIGURATION
-# =========================================================
+import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
+
+from campusbot.analytics import most_asked_questions
+from campusbot.faq import (
+    available_categories,
+    faqs_in_category,
+    load_faq_csv,
+    load_local_faqs,
+    retrieve_faq,
+)
+from campusbot.feedback import record_feedback
+from campusbot.intent_detection import detect_intent
+from campusbot.memory import resolve_followup
+from campusbot.multilingual import (
+    CATEGORY_LABELS,
+    UI_TEXT,
+    detect_language,
+    expand_multilingual_query,
+)
+from campusbot.ui_components import apply_theme, copy_button
+
+
+ROOT = Path(__file__).parent
+LANGUAGES = ("English", "Hindi", "Marathi")
+THEMES = ("Light", "Dark")
+
+
+def tr(key):
+    return UI_TEXT[st.session_state.language][key]
+
+
+def initialize_state():
+    defaults = {
+        "language": "English",
+        "theme": "Light",
+        "page": "Chat",
+        "messages": [],
+        "feedback": {},
+        "asked_questions": [],
+        "selected_category": None,
+        "uploaded_faqs": [],
+        "processed_uploads": set(),
+        "notice": None,
+        "conversation_context": None,
+        "faq_load_error": None,
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+
+def current_faqs():
+    try:
+        local_faqs = load_local_faqs(ROOT / "data")
+        st.session_state.faq_load_error = None
+    except (OSError, ValueError) as error:
+        local_faqs = []
+        st.session_state.faq_load_error = str(error)
+    return local_faqs + st.session_state.uploaded_faqs
+
+
+def ask_question(question, regenerate=False, resolved_question=None, replace_index=None):
+    question = question.strip()
+    if not question:
+        return
+
+    all_faqs = current_faqs()
+    intent = detect_intent(question)
+    if resolved_question is None:
+        prior_context = (
+            st.session_state.conversation_context
+            if intent == "followup"
+            else None
+        )
+        retrieval_question = resolve_followup(question, prior_context)
+    else:
+        retrieval_question = resolved_question
+
+    if intent == "greeting":
+        answer = tr("greeting_reply")
+        match = None
+    elif intent == "farewell":
+        answer = tr("farewell_reply")
+        match = None
+    elif intent == "small_talk":
+        answer = tr("smalltalk_reply")
+        match = None
+    elif intent == "out_of_scope":
+        match = retrieve_faq(expand_multilingual_query(retrieval_question), all_faqs)
+        answer = match.faq.answer if match else tr("out_of_scope_reply")
+    else:
+        match = retrieve_faq(expand_multilingual_query(retrieval_question), all_faqs)
+        if match:
+            answer = match.faq.answer
+        else:
+            answer = tr("no_answer")
+
+    if not regenerate:
+        st.session_state.messages.append(
+            {
+                "role": "user",
+                "content": question,
+                "detected_language": detect_language(question),
+                "resolved_question": retrieval_question,
+            }
+        )
+        st.session_state.asked_questions.append(question)
+        if intent in {"faq", "followup"}:
+            st.session_state.conversation_context = retrieval_question
+
+    message = {"role": "assistant", "content": answer}
+    if match:
+        message["source"] = {
+            "category": match.faq.category,
+            "source": match.faq.source,
+            "score": match.score,
+            "matched_terms": match.matched_terms,
+        }
+    if replace_index is None:
+        st.session_state.messages.append(message)
+    else:
+        st.session_state.messages[replace_index] = message
+        st.session_state.feedback.pop(str(replace_index), None)
+
+
+def reset_conversation():
+    st.session_state.messages = []
+    st.session_state.feedback = {}
+    st.session_state.asked_questions = []
+    st.session_state.conversation_context = None
+    st.session_state.notice = "cleared"
+
 
 st.set_page_config(
     page_title="CampusBot | College Assistant",
     page_icon="🎓",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
-
-# =========================================================
-# 2. TRANSLATIONS
-# =========================================================
-
-T = {
-    "English": {
-        "brand": "CampusBot",
-        "tagline": "Your Campus. Your Answers. Anytime.",
-        "nav": "Navigation",
-        "chat_page": "💬 Chat Assistant",
-        "about_page": "ℹ️ About CampusBot",
-        "help_page": "❓ Help & Support",
-        "language": "Language",
-        "theme": "Appearance",
-        "light": "☀️ Light",
-        "dark": "🌙 Dark",
-        "new_chat": "＋ New Chat",
-        "clear": "🗑️ Clear Chat",
-        "welcome": "Welcome to CampusBot! 👋",
-        "description": "Your smart college assistant. Get help with academics, examinations, library information and campus life.",
-        "suggestions": "What can I help you with?",
-        "library": "📚 Library timings",
-        "exam": "📝 Exam timetable",
-        "admission": "🎓 Admission details",
-        "holidays": "📅 College holidays",
-        "chat_title": "Your Conversation",
-        "placeholder": "Ask anything about your college...",
-        "empty": "Your conversation will appear here.",
-        "thinking": "CampusBot is thinking...",
-        "answer": "Thank you for your question! 😊 I am CampusBot. The official college FAQ knowledge base will provide verified information here once connected.",
-        "feedback": "Was this answer helpful?",
-        "liked": "Thanks for your feedback!",
-        "disliked": "Thanks! We'll work to improve this answer.",
-        "about_title": "About CampusBot 🎓",
-        "about_text": "CampusBot is an AI-powered college assistant designed to help students find college information quickly and easily.",
-        "about_1": "Get answers to frequently asked college questions.",
-        "about_2": "Explore academic, examination and library information.",
-        "about_3": "Use the interface in English, Hindi or Marathi.",
-        "about_4": "Get a convenient student-friendly chat experience.",
-        "help_title": "How to use CampusBot",
-        "help_1": "Choose your preferred language from the sidebar.",
-        "help_2": "Select Light or Dark appearance.",
-        "help_3": "Click a suggested question or type your own question.",
-        "help_4": "Use New Chat to start another conversation.",
-        "help_5": "Use the feedback buttons to rate sample answers.",
-        "footer": "Made for students, with ❤️",
-        "cleared": "Your conversation has been cleared.",
-        "welcome_note": "Ask your first question to get started!",
-        "demo_notice": "Demo mode: answers are sample responses until the college FAQ backend is connected."
-    },
-
-    "Hindi": {
-        "brand": "कैंपसबॉट",
-        "tagline": "आपका कैंपस। आपके जवाब। कभी भी।",
-        "nav": "नेविगेशन",
-        "chat_page": "💬 चैट सहायक",
-        "about_page": "ℹ️ कैंपसबॉट के बारे में",
-        "help_page": "❓ सहायता",
-        "language": "भाषा",
-        "theme": "दिखावट",
-        "light": "☀️ लाइट",
-        "dark": "🌙 डार्क",
-        "new_chat": "＋ नई चैट",
-        "clear": "🗑️ चैट साफ़ करें",
-        "welcome": "कैंपसबॉट में आपका स्वागत है! 👋",
-        "description": "आपका स्मार्ट कॉलेज सहायक। पढ़ाई, परीक्षा, लाइब्रेरी और कॉलेज जीवन से जुड़ी जानकारी प्राप्त करें।",
-        "suggestions": "मैं आपकी कैसे मदद कर सकता हूँ?",
-        "library": "📚 लाइब्रेरी का समय",
-        "exam": "📝 परीक्षा समय-सारणी",
-        "admission": "🎓 प्रवेश की जानकारी",
-        "holidays": "📅 कॉलेज की छुट्टियाँ",
-        "chat_title": "आपकी बातचीत",
-        "placeholder": "अपने कॉलेज से जुड़ा कोई भी प्रश्न पूछें...",
-        "empty": "आपकी बातचीत यहाँ दिखाई देगी।",
-        "thinking": "कैंपसबॉट सोच रहा है...",
-        "answer": "आपके प्रश्न के लिए धन्यवाद! 😊 मैं कैंपसबॉट हूँ। कॉलेज का आधिकारिक FAQ सिस्टम जुड़ने के बाद यहाँ सत्यापित जानकारी मिलेगी।",
-        "feedback": "क्या यह जवाब उपयोगी था?",
-        "liked": "आपकी प्रतिक्रिया के लिए धन्यवाद!",
-        "disliked": "धन्यवाद! हम इस जवाब को बेहतर बनाने का प्रयास करेंगे।",
-        "about_title": "कैंपसबॉट के बारे में 🎓",
-        "about_text": "कैंपसबॉट एक AI कॉलेज सहायक है, जो छात्रों को कॉलेज की जानकारी जल्दी और आसानी से खोजने में मदद करता है।",
-        "about_1": "कॉलेज के सामान्य प्रश्नों के उत्तर प्राप्त करें।",
-        "about_2": "पढ़ाई, परीक्षा और लाइब्रेरी की जानकारी प्राप्त करें।",
-        "about_3": "अंग्रेज़ी, हिंदी या मराठी में इंटरफ़ेस का उपयोग करें।",
-        "about_4": "छात्रों के लिए आसान चैट अनुभव प्राप्त करें।",
-        "help_title": "कैंपसबॉट का उपयोग कैसे करें",
-        "help_1": "साइडबार से अपनी पसंदीदा भाषा चुनें।",
-        "help_2": "लाइट या डार्क थीम चुनें।",
-        "help_3": "सुझाए गए प्रश्न पर क्लिक करें या अपना प्रश्न लिखें।",
-        "help_4": "नई बातचीत शुरू करने के लिए नई चैट चुनें।",
-        "help_5": "जवाब को रेट करने के लिए प्रतिक्रिया बटन दबाएँ।",
-        "footer": "छात्रों के लिए, ❤️ के साथ बनाया गया",
-        "cleared": "आपकी बातचीत साफ़ कर दी गई है।",
-        "welcome_note": "शुरू करने के लिए अपना पहला प्रश्न पूछें!",
-        "demo_notice": "डेमो मोड: कॉलेज FAQ सिस्टम जुड़ने तक नमूना जवाब दिखाए जाएँगे।"
-    },
-
-    "Marathi": {
-        "brand": "कॅम्पसबॉट",
-        "tagline": "तुमचा कॅम्पस। तुमची उत्तरे। कधीही।",
-        "nav": "नेव्हिगेशन",
-        "chat_page": "💬 चॅट सहाय्यक",
-        "about_page": "ℹ️ कॅम्पसबॉटबद्दल",
-        "help_page": "❓ मदत",
-        "language": "भाषा",
-        "theme": "दिसण्याची पद्धत",
-        "light": "☀️ लाइट",
-        "dark": "🌙 डार्क",
-        "new_chat": "＋ नवीन चॅट",
-        "clear": "🗑️ चॅट साफ करा",
-        "welcome": "कॅम्पसबॉटमध्ये तुमचे स्वागत आहे! 👋",
-        "description": "तुमचा स्मार्ट कॉलेज सहाय्यक. अभ्यास, परीक्षा, ग्रंथालय आणि कॉलेज जीवनाबद्दल माहिती मिळवा.",
-        "suggestions": "मी तुम्हाला कशी मदत करू शकतो?",
-        "library": "📚 ग्रंथालयाची वेळ",
-        "exam": "📝 परीक्षेचे वेळापत्रक",
-        "admission": "🎓 प्रवेशाची माहिती",
-        "holidays": "📅 कॉलेजच्या सुट्ट्या",
-        "chat_title": "तुमचा संवाद",
-        "placeholder": "तुमच्या कॉलेजशी संबंधित कोणताही प्रश्न विचारा...",
-        "empty": "तुमचा संवाद येथे दिसेल.",
-        "thinking": "कॅम्पसबॉट विचार करत आहे...",
-        "answer": "तुमच्या प्रश्नाबद्दल धन्यवाद! 😊 मी कॅम्पसबॉट आहे. कॉलेजची अधिकृत FAQ प्रणाली जोडल्यानंतर येथे पडताळलेली माहिती मिळेल.",
-        "feedback": "हे उत्तर उपयुक्त होते का?",
-        "liked": "तुमच्या अभिप्रायाबद्दल धन्यवाद!",
-        "disliked": "धन्यवाद! आम्ही हे उत्तर अधिक चांगले करण्याचा प्रयत्न करू.",
-        "about_title": "कॅम्पसबॉटबद्दल 🎓",
-        "about_text": "कॅम्पसबॉट हा AI कॉलेज सहाय्यक आहे. तो विद्यार्थ्यांना कॉलेजची माहिती जलद आणि सहज शोधण्यात मदत करतो.",
-        "about_1": "कॉलेजच्या सामान्य प्रश्नांची उत्तरे मिळवा.",
-        "about_2": "अभ्यास, परीक्षा आणि ग्रंथालयाची माहिती मिळवा.",
-        "about_3": "इंग्रजी, हिंदी किंवा मराठीमध्ये इंटरफेस वापरा.",
-        "about_4": "विद्यार्थ्यांसाठी सोपा चॅट अनुभव मिळवा.",
-        "help_title": "कॅम्पसबॉट कसा वापरावा",
-        "help_1": "साइडबारमधून तुमची आवडती भाषा निवडा.",
-        "help_2": "लाइट किंवा डार्क थीम निवडा.",
-        "help_3": "सुचवलेल्या प्रश्नावर क्लिक करा किंवा स्वतःचा प्रश्न विचारा.",
-        "help_4": "नवीन संवाद सुरू करण्यासाठी नवीन चॅट निवडा.",
-        "help_5": "उत्तराला रेटिंग देण्यासाठी अभिप्राय बटणे वापरा.",
-        "footer": "विद्यार्थ्यांसाठी, ❤️ सह तयार केलेले",
-        "cleared": "तुमचा संवाद साफ करण्यात आला आहे.",
-        "welcome_note": "सुरुवात करण्यासाठी तुमचा पहिला प्रश्न विचारा!",
-        "demo_notice": "डेमो मोड: कॉलेज FAQ प्रणाली जोडेपर्यंत नमुना उत्तरे दाखवली जातील."
-    }
-}
-
-# =========================================================
-# 3. SESSION STATE
-# =========================================================
-
-defaults = {
-    "language": "English",
-    "theme": "Light",
-    "page": "Chat",
-    "messages": [],
-    "feedback": {},
-    "notice": None
-}
-
-for key, value in defaults.items():
-    if key not in st.session_state:
-        st.session_state[key] = value
-
-# Current translation
-t = T[st.session_state.language]
-
-# =========================================================
-# 4. SIDEBAR CONTROLS
-# =========================================================
+initialize_state()
+apply_theme(st.session_state.theme)
 
 with st.sidebar:
-
-    st.markdown(
-        f"<h1 style='margin-bottom:0'>🎓 {t['brand']}</h1>",
-        unsafe_allow_html=True
-    )
-
-    st.caption(t["tagline"])
+    st.markdown(f"# 🎓 {tr('brand')}")
+    st.caption(tr("tagline"))
     st.divider()
-
-    st.subheader(t["nav"])
-
-    pages = ["Chat", "About", "Help"]
-
-    page_labels = {
-        "Chat": t["chat_page"],
-        "About": t["about_page"],
-        "Help": t["help_page"]
-    }
-
+    st.selectbox(tr("language"), LANGUAGES, key="language")
     st.radio(
-        t["nav"],
-        pages,
-        format_func=lambda x: page_labels[x],
-        key="page",
-        label_visibility="collapsed"
-    )
-
-    st.divider()
-
-    # Language
-    st.subheader("🌐 " + t["language"])
-
-    language_labels = {
-        "English": "English",
-        "Hindi": "हिन्दी",
-        "Marathi": "मराठी"
-    }
-
-    st.selectbox(
-        t["language"],
-        ["English", "Hindi", "Marathi"],
-        format_func=lambda x: language_labels[x],
-        key="language",
-        label_visibility="collapsed"
-    )
-
-    # Refresh translation after selection
-    t = T[st.session_state.language]
-
-    st.divider()
-
-    # Theme
-    st.subheader("🎨 " + t["theme"])
-
-    theme_labels = {
-        "Light": t["light"],
-        "Dark": t["dark"]
-    }
-
-    st.radio(
-        t["theme"],
-        ["Light", "Dark"],
-        format_func=lambda x: theme_labels[x],
+        tr("theme"),
+        THEMES,
+        format_func=lambda value: tr("light") if value == "Light" else tr("dark"),
         key="theme",
-        label_visibility="collapsed"
+        horizontal=True,
     )
-
     st.divider()
-
-    # Chat management
-    if st.button(t["new_chat"], use_container_width=True):
-        st.session_state.messages = []
-        st.session_state.feedback = {}
-        st.session_state.notice = "cleared"
+    st.radio(
+        tr("navigation"),
+        ("Chat", "Categories", "Analytics", "Admin", "About", "Help"),
+        format_func=lambda value: tr("page_" + value.lower()),
+        key="page",
+        label_visibility="collapsed",
+    )
+    if st.button(tr("new_chat"), key="new_chat_button", use_container_width=True):
+        reset_conversation()
         st.session_state.page = "Chat"
         st.rerun()
+    st.caption(tr("session_note"))
 
-    if st.button(t["clear"], use_container_width=True):
-        st.session_state.messages = []
-        st.session_state.feedback = {}
-        st.session_state.notice = "cleared"
-        st.rerun()
+faqs = current_faqs()
+page = st.session_state.page
+if st.session_state.faq_load_error:
+    st.error(tr("upload_error").format(error=st.session_state.faq_load_error))
 
-    st.divider()
-    st.caption(t["footer"])
-
-# =========================================================
-# 5. THEME STYLING
-# =========================================================
-
-if st.session_state.theme == "Dark":
-    BG = "#0B1220"
-    SIDEBAR = "#111C30"
-    CARD = "#18263D"
-    TEXT = "#F1F5F9"
-    MUTED = "#A9B9CE"
-    ACCENT = "#60A5FA"
-    BORDER = "#2B3B54"
-    USER_BUBBLE = "#173B64"
-    BOT_BUBBLE = "#18263D"
-else:
-    BG = "#F5F8FE"
-    SIDEBAR = "#EAF1FC"
-    CARD = "#FFFFFF"
-    TEXT = "#172554"
-    MUTED = "#64748B"
-    ACCENT = "#2563EB"
-    BORDER = "#DCE6F5"
-    USER_BUBBLE = "#DBEAFE"
-    BOT_BUBBLE = "#FFFFFF"
-
-st.markdown(f"""
-<style>
-
-.stApp {{
-    background-color: {BG};
-    color: {TEXT};
-}}
-
-.block-container {{
-    max-width: 1150px;
-    padding-top: 2rem;
-    padding-bottom: 3rem;
-}}
-
-[data-testid="stSidebar"] {{
-    background-color: {SIDEBAR};
-}}
-
-[data-testid="stSidebar"] * {{
-    color: {TEXT};
-}}
-
-h1, h2, h3, p, label, .stMarkdown {{
-    color: {TEXT};
-}}
-
-[data-testid="stCaptionContainer"] p {{
-    color: {MUTED};
-}}
-
-.stButton > button {{
-    width: 100%;
-    min-height: 44px;
-    border-radius: 12px;
-    border: 1px solid {BORDER};
-    background-color: {CARD};
-    color: {TEXT};
-    font-weight: 600;
-    transition: 0.2s;
-}}
-
-.stButton > button:hover {{
-    border-color: {ACCENT};
-    color: {ACCENT};
-}}
-
-[data-testid="stChatMessage"] {{
-    background-color: {BOT_BUBBLE};
-    border: 1px solid {BORDER};
-    border-radius: 16px;
-    padding: 12px;
-}}
-
-[data-testid="stChatInput"] {{
-    background-color: {CARD};
-    border: 1px solid {BORDER};
-    border-radius: 16px;
-}}
-
-[data-testid="stChatInput"] textarea {{
-    color: {TEXT};
-}}
-
-[data-baseweb="select"] > div {{
-    background-color: {CARD};
-    color: {TEXT};
-    border-color: {BORDER};
-}}
-
-[data-testid="stRadio"] label {{
-    color: {TEXT};
-}}
-
-hr {{
-    border-color: {BORDER};
-}}
-
-.campus-card {{
-    background-color: {CARD};
-    border: 1px solid {BORDER};
-    padding: 22px;
-    border-radius: 18px;
-    margin-bottom: 14px;
-}}
-
-.campus-subtitle {{
-    color: {MUTED};
-    font-size: 14px;
-}}
-
-.campus-pill {{
-    display: inline-block;
-    background-color: {USER_BUBBLE};
-    color: {ACCENT};
-    padding: 7px 12px;
-    border-radius: 20px;
-    font-size: 13px;
-    margin: 3px;
-}}
-
-</style>
-""", unsafe_allow_html=True)
-
-# =========================================================
-# 6. HELPER: SAMPLE RESPONSE
-# =========================================================
-
-def get_sample_response(question, language):
-    """
-    Temporary response for UI testing.
-    Replace this function with the team's RAG chatbot
-    when the backend is integrated.
-    """
-    return T[language]["answer"]
-
-
-# =========================================================
-# 7. CHAT PAGE
-# =========================================================
-
-if st.session_state.page == "Chat":
-
-    st.title(t["welcome"])
-    st.write(t["description"])
-
+if page == "Chat":
+    st.title(tr("welcome"))
+    st.write(tr("description"))
     if st.session_state.notice == "cleared":
-        st.success(t["cleared"])
+        st.success(tr("cleared"))
         st.session_state.notice = None
 
-    st.markdown(
-        f"<p class='campus-subtitle'>{t['demo_notice']}</p>",
-        unsafe_allow_html=True
-    )
-
-    st.divider()
-
-    # Suggested questions
-    st.subheader(t["suggestions"])
-
-    suggestions = [
-        ("library", "What are the library timings?"),
-        ("exam", "Where can I find the exam timetable?"),
-        ("admission", "Tell me about admission details."),
-        ("holidays", "Tell me about college holidays.")
-    ]
-
-    left, right = st.columns(2)
-
-    for index, (key, english_question) in enumerate(suggestions):
-
-        column = left if index % 2 == 0 else right
-
-        with column:
-            if st.button(t[key], key=f"suggestion_{key}"):
-                translated_questions = {
-                    "library": {
-                        "English": "What are the library timings?",
-                        "Hindi": "लाइब्रेरी का समय क्या है?",
-                        "Marathi": "ग्रंथालयाची वेळ काय आहे?"
-                    },
-                    "exam": {
-                        "English": "Where can I find the exam timetable?",
-                        "Hindi": "मुझे परीक्षा समय-सारणी कहाँ मिलेगी?",
-                        "Marathi": "मला परीक्षेचे वेळापत्रक कुठे मिळेल?"
-                    },
-                    "admission": {
-                        "English": "Tell me about admission details.",
-                        "Hindi": "मुझे प्रवेश की जानकारी दें।",
-                        "Marathi": "मला प्रवेशाची माहिती द्या."
-                    },
-                    "holidays": {
-                        "English": "Tell me about college holidays.",
-                        "Hindi": "मुझे कॉलेज की छुट्टियों के बारे में बताएं।",
-                        "Marathi": "मला कॉलेजच्या सुट्ट्यांबद्दल सांगा."
-                    }
-                }
-
-                st.session_state.pending_question = translated_questions[key][
-                    st.session_state.language
-                ]
-
-    st.divider()
-
-    st.subheader(t["chat_title"])
-
-    # Display conversation
     if not st.session_state.messages:
-        st.info(t["welcome_note"])
-        st.caption(t["empty"])
+        if not faqs:
+            st.info(tr("no_dataset"))
+            if st.button(tr("page_admin"), key="welcome_open_admin"):
+                st.session_state.page = "Admin"
+                st.rerun()
+        else:
+            categories = available_categories(faqs)
+            if categories:
+                st.markdown(f"### {tr('category_cards')}")
+                columns = st.columns(3)
+                for index, category in enumerate(categories):
+                    with columns[index % 3]:
+                        label = CATEGORY_LABELS[st.session_state.language].get(
+                            category, category
+                        )
+                        if st.button(
+                            f"📂 {label}",
+                            key=f"welcome_category_{index}",
+                            use_container_width=True,
+                        ):
+                            st.session_state.page = "Categories"
+                            st.session_state.selected_category = category
+                            st.rerun()
+
+            st.markdown(f"### {tr('suggestions')}")
+            columns = st.columns(2)
+            for index, faq in enumerate(faqs[:6]):
+                with columns[index % 2]:
+                    digest = hashlib.sha256(
+                        f"{faq.category}\0{faq.question}".encode("utf-8")
+                    ).hexdigest()[:12]
+                    if st.button(
+                        faq.question,
+                        key=f"suggested_question_{index}_{digest}",
+                        use_container_width=True,
+                    ):
+                        ask_question(faq.question)
+                        st.rerun()
 
     for index, message in enumerate(st.session_state.messages):
-
-        avatar = "🧑‍🎓" if message["role"] == "user" else "🎓"
-
-        with st.chat_message(message["role"], avatar=avatar):
+        role = message["role"]
+        with st.chat_message(role, avatar="🧑‍🎓" if role == "user" else "🎓"):
             st.markdown(message["content"])
-
-            if message["role"] == "assistant":
-
-                st.caption(t["feedback"])
-
-                col_like, col_dislike, col_status = st.columns(
-                    [1, 1, 5]
+            if role == "assistant":
+                copy_button(
+                    message["content"],
+                    f"copy_{index}",
+                    tr("copy"),
+                    tr("copy_success"),
+                    tr("copy_failed"),
                 )
-
-                with col_like:
-                    if st.button("👍", key=f"like_{index}"):
-                        st.session_state.feedback[str(index)] = "like"
+                source = message.get("source")
+                if source:
+                    st.caption(
+                        tr("source_label").format(
+                            category=source["category"],
+                            source=source["source"],
+                        )
+                    )
+                    relevance = (
+                        tr("relevance_high")
+                        if source["score"] >= 0.45
+                        else tr("relevance_moderate")
+                    )
+                    st.caption(
+                        tr("relevance").format(
+                            score=round(source["score"] * 100),
+                            label=relevance,
+                            terms=", ".join(source["matched_terms"]),
+                        )
+                    )
+                else:
+                    st.caption(tr("feedback_prompt"))
+                left, right, regenerate_col = st.columns([1, 1, 2])
+                with left:
+                    if st.button("👍", key=f"up_{index}", help=tr("helpful")):
+                        record_feedback(st.session_state.feedback, index, "up")
                         st.rerun()
-
-                with col_dislike:
-                    if st.button("👎", key=f"dislike_{index}"):
-                        st.session_state.feedback[str(index)] = "dislike"
+                with right:
+                    if st.button("👎", key=f"down_{index}", help=tr("not_helpful")):
+                        record_feedback(st.session_state.feedback, index, "down")
                         st.rerun()
+                with regenerate_col:
+                    if st.button(tr("regenerate"), key=f"regenerate_{index}"):
+                        user_position = next(
+                            (
+                                position
+                                for position in range(index - 1, -1, -1)
+                                if st.session_state.messages[position]["role"] == "user"
+                            ),
+                            None,
+                        )
+                        if user_position is not None:
+                            user_message = st.session_state.messages[user_position]
+                            resolved_question = user_message.get("resolved_question")
+                            if resolved_question is None:
+                                prior_context = next(
+                                    (
+                                        previous.get(
+                                            "resolved_question", previous["content"]
+                                        )
+                                        for previous in reversed(
+                                            st.session_state.messages[:user_position]
+                                        )
+                                        if previous["role"] == "user"
+                                    ),
+                                    None,
+                                )
+                                resolved_question = resolve_followup(
+                                    user_message["content"], prior_context
+                                )
+                            ask_question(
+                                user_message["content"],
+                                regenerate=True,
+                                resolved_question=resolved_question,
+                                replace_index=index,
+                            )
+                            st.rerun()
+                feedback = st.session_state.feedback.get(str(index))
+                if feedback:
+                    st.caption(tr("thanks_feedback"))
 
-                with col_status:
-                    feedback = st.session_state.feedback.get(str(index))
-
-                    if feedback == "like":
-                        st.caption(t["liked"])
-                    elif feedback == "dislike":
-                        st.caption(t["disliked"])
-
-    # Chat input
-    user_input = st.chat_input(t["placeholder"])
-
-    # Process suggested question or typed question
-    question = None
-
-    if st.session_state.get("pending_question"):
-        question = st.session_state.pending_question
-        st.session_state.pending_question = None
-
-    elif user_input:
-        question = user_input.strip()
-
-    if question:
-
-        st.session_state.messages.append({
-            "role": "user",
-            "content": question
-        })
-
-        with st.spinner(t["thinking"]):
-            answer = get_sample_response(
-                question,
-                st.session_state.language
-            )
-
-        st.session_state.messages.append({
-            "role": "assistant",
-            "content": answer
-        })
-
+    typed_question = st.chat_input(tr("placeholder"))
+    if typed_question:
+        with st.spinner(tr("thinking")):
+            ask_question(typed_question)
         st.rerun()
 
+elif page == "Categories":
+    st.title(tr("categories_title"))
+    st.write(tr("categories_intro"))
+    categories = available_categories(faqs)
+    if not categories:
+        st.info(tr("category_empty"))
+    else:
+        columns = st.columns(2)
+        for index, category in enumerate(categories):
+            with columns[index % 2]:
+                label = CATEGORY_LABELS[st.session_state.language].get(category, category)
+                if st.button(
+                    f"📂 {label}",
+                    key=f"category_{index}",
+                    use_container_width=True,
+                ):
+                    st.session_state.selected_category = category
 
-# =========================================================
-# 8. ABOUT PAGE
-# =========================================================
+    selected = st.session_state.selected_category
+    if selected and selected in categories:
+        st.subheader(CATEGORY_LABELS[st.session_state.language].get(selected, selected))
+        category_faqs = faqs_in_category(faqs, selected)
+        for index, faq in enumerate(category_faqs):
+            if st.button(faq.question, key=f"category_question_{selected}_{index}"):
+                st.session_state.page = "Chat"
+                ask_question(faq.question)
+                st.rerun()
 
-elif st.session_state.page == "About":
+elif page == "Analytics":
+    st.title(tr("analytics_title"))
+    questions = most_asked_questions(st.session_state.asked_questions)
+    if questions:
+        st.bar_chart({"Questions asked": {question: count for question, count in questions}})
+        for question, count in questions:
+            st.write(f"**{count} ×** {question}")
+    else:
+        st.info(tr("analytics_empty"))
+    feedback_counts = {
+        "👍": sum(value == "up" for value in st.session_state.feedback.values()),
+        "👎": sum(value == "down" for value in st.session_state.feedback.values()),
+    }
+    st.metric(tr("feedback_total"), sum(feedback_counts.values()))
+    st.write(feedback_counts)
 
-    st.title(t["about_title"])
-
-    st.markdown(
-        f"<div class='campus-card'>{t['about_text']}</div>",
-        unsafe_allow_html=True
-    )
-
-    st.subheader(t["suggestions"])
-
-    st.markdown(f"""
-    <div class="campus-card">
-        <p>🎓 {t['about_1']}</p>
-        <p>📚 {t['about_2']}</p>
-        <p>🌐 {t['about_3']}</p>
-        <p>💬 {t['about_4']}</p>
-    </div>
-    """, unsafe_allow_html=True)
-
-    st.caption(t["footer"])
-
-
-# =========================================================
-# 9. HELP PAGE
-# =========================================================
-
-elif st.session_state.page == "Help":
-
-    st.title(t["help_title"])
-
-    help_items = [
-        t["help_1"],
-        t["help_2"],
-        t["help_3"],
-        t["help_4"],
-        t["help_5"]
-    ]
-
-    for index, item in enumerate(help_items, start=1):
-        st.markdown(
-            f"""
-            <div class="campus-card">
-                <strong>{index}.</strong> {item}
-            </div>
-            """,
-            unsafe_allow_html=True
+elif page == "Admin":
+    st.title(tr("admin_title"))
+    st.write(tr("admin_intro"))
+    st.caption(tr("csv_format"))
+    uploaded_file = st.file_uploader(tr("upload_csv"), type=["csv"])
+    if uploaded_file:
+        digest = hashlib.sha256(uploaded_file.getvalue()).hexdigest()
+        if digest not in st.session_state.processed_uploads:
+            try:
+                imported = load_faq_csv(uploaded_file.getvalue(), filename=uploaded_file.name)
+                st.session_state.uploaded_faqs.extend(imported)
+                st.session_state.processed_uploads.add(digest)
+                faqs = current_faqs()
+                st.success(tr("upload_success").format(count=len(imported)))
+            except (ValueError, UnicodeDecodeError) as error:
+                st.error(tr("upload_error").format(error=str(error)))
+        else:
+            st.success(tr("already_uploaded"))
+    st.metric(tr("faq_count"), len(faqs))
+    if faqs:
+        st.dataframe(
+            [
+                {"Question": faq.question, "Category": faq.category, "Source": faq.source}
+                for faq in faqs
+            ],
+            use_container_width=True,
+            hide_index=True,
         )
+    try:
+        app_url = st.secrets.get("APP_URL", "")
+    except StreamlitSecretNotFoundError:
+        app_url = ""
+    if app_url:
+        st.markdown(f"[{tr('deployed_app')}]({app_url})")
+    else:
+        st.caption(tr("deployment_unconfigured"))
 
-    st.caption(t["footer"])
+elif page == "About":
+    st.title(tr("about_title"))
+    st.write(tr("about_text"))
+    st.info(tr("about_grounding"))
+
+elif page == "Help":
+    st.title(tr("help_title"))
+    for item in tr("help_items"):
+        st.markdown(f"- {item}")
+    st.caption(tr("help_grounding"))

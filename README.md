@@ -1,153 +1,79 @@
-import streamlit as st
+# CampusBot
 
-# Page configuration
-st.set_page_config(
-    page_title="CampusBot",
-    page_icon="🎓",
-    layout="wide"
-)
+CampusBot is a Streamlit college FAQ interface. This workspace has no official FAQ data or pre-existing RAG pipeline, so it only returns answers present in a verified FAQ CSV. It does not invent college facts or translate answer text.
 
-# Custom CSS
-st.markdown("""
-<style>
-.stApp {
-    background-color: #F8FAFC;
-}
+## Requirements and setup
 
-.main-title {
-    color: #172554;
-    font-size: 38px;
-    font-weight: bold;
-}
+Python 3.10 or later is recommended.
 
-.subtitle {
-    color: #64748B;
-    font-size: 16px;
-}
+```powershell
+Set-Location C:\Users\sawal\OneDrive\Documents\CampusBot-UI
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+```
 
-.stChatMessage {
-    border-radius: 12px;
-}
+Run the app:
 
-div.stButton > button {
-    border-radius: 10px;
-    border: 1px solid #2563EB;
-    color: #2563EB;
-    background-color: white;
-}
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run app.py
+```
 
-div.stButton > button:hover {
-    background-color: #2563EB;
-    color: white;
-}
-</style>
-""", unsafe_allow_html=True)
+## Connect verified FAQ data
 
-# Sidebar
-with st.sidebar:
-    st.title("🎓 CampusBot")
-    st.caption("Your Campus. Your Answers. Anytime.")
+Create `data\faqs.csv` or open **FAQ Admin** in the app and upload a UTF-8 CSV. Both ways require `question` and `answer` headers. Optional headers are `category` and `source` (or `source_info`). The admin upload is kept in Streamlit session state and is not written to disk.
 
-    st.divider()
+The CSV header format is:
 
-    st.subheader("Navigation")
+```csv
+question,answer,category,source
+```
 
-    if st.button("🏠 Home", use_container_width=True):
-        st.session_state.messages = []
+Use only current official college information. No sample FAQ answers are included. Local CSV files in `data` are read at app startup. Retrieval is a lightweight token relevance search and shows its source, matched terms, and a query-coverage score. This score is not a probability that the answer is correct. There is no generative model dependency.
 
-    if st.button("🗑️ Clear Chat", use_container_width=True):
-        st.session_state.messages = []
-        st.rerun()
+Hindi and Marathi questions can map recognized topic terms to English FAQ terms. The selected language changes the interface; answers and citations remain exactly as provided by their FAQ source. Uncertain queries receive a safe no-answer response. The category cards and suggested questions are populated from available FAQ rows.
 
-    st.divider()
+## Features
 
-    st.subheader("🌐 Select Language")
+- Session-local chat history and chained follow-up context; regenerate reuses the correct turn context.
+- English, Hindi, and Marathi interface text.
+- Dynamic category navigation and suggested questions based only on loaded FAQ entries.
+- CSV validation and per-session FAQ uploads.
+- Source citations, matched terms, query-coverage score, copy, feedback, and regenerate controls.
+- Light/dark themes, responsive layout, conversation reset, and session-only analytics.
+- No paid APIs, API keys, or model downloads.
 
-    language = st.selectbox(
-        "Choose your language",
-        ["English", "Hindi", "Marathi"]
-    )
+## Optional deployment link
 
-    st.divider()
+Set `APP_URL` in Streamlit secrets to display the configured URL in FAQ Admin:
 
-    st.caption("CampusBot | College FAQ Assistant")
+```toml
+APP_URL = "https://your-deployed-campusbot-url"
+```
 
-# Main page
-st.markdown(
-    '<div class="main-title">Hello! Welcome to CampusBot 👋</div>',
-    unsafe_allow_html=True
-)
+Without a configured URL the app does not show a QR code or a fake deployment link.
 
-st.markdown(
-    '<div class="subtitle">Your AI-powered college assistant. Ask me anything about your campus!</div>',
-    unsafe_allow_html=True
-)
+## Tests
 
-st.write("")
+```powershell
+.\.venv\Scripts\python.exe -m pytest
+```
 
-# Suggested questions
-st.subheader("💡 Suggested Questions")
+## Project structure
 
-col1, col2 = st.columns(2)
-
-with col1:
-    if st.button("📚 Library timings", use_container_width=True):
-        st.session_state.user_question = "What are the library timings?"
-
-    if st.button("📝 Exam timetable", use_container_width=True):
-        st.session_state.user_question = "Where can I find the exam timetable?"
-
-with col2:
-    if st.button("🎓 Admission details", use_container_width=True):
-        st.session_state.user_question = "What are the admission details?"
-
-    if st.button("📅 College holidays", use_container_width=True):
-        st.session_state.user_question = "Tell me about college holidays."
-
-st.divider()
-
-st.subheader("💬 Chat with CampusBot")
-
-# Initialize chat history
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
-# Display previous messages
-for message in st.session_state.messages:
-    with st.chat_message(message["role"]):
-        st.write(message["content"])
-
-# Handle suggested question
-question = st.session_state.pop("user_question", None)
-
-# Chat input
-user_input = st.chat_input("Ask your college-related question...")
-
-if user_input:
-    question = user_input
-
-# Temporary sample response
-if question:
-    st.session_state.messages.append(
-        {"role": "user", "content": question}
-    )
-
-    with st.chat_message("user"):
-        st.write(question)
-
-    answer = (
-        "Thank you for your question! 😊 "
-        "I am CampusBot. The college information system "
-        "will be connected here soon."
-    )
-
-    st.session_state.messages.append(
-        {"role": "assistant", "content": answer}
-    )
-
-    with st.chat_message("assistant"):
-        st.write(answer)
-
-# Footer
-st.divider()
-st.caption("© 2026 CampusBot | Made for Students ❤️")
+```text
+CampusBot-UI/
+├── app.py
+├── campusbot/
+│   ├── analytics.py
+│   ├── faq.py
+│   ├── feedback.py
+│   ├── intent_detection.py
+│   ├── memory.py
+│   ├── multilingual.py
+│   └── ui_components.py
+├── data/                 # Add verified FAQ CSVs here
+├── 03-Research/          # Design brief, feature research, inspiration checklist
+├── tests/
+├── requirements.txt
+└── requirements-dev.txt
+```
